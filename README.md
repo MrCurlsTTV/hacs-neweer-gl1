@@ -31,6 +31,11 @@ Other Neewer WiFi models that share the same UDP protocol may work but are not v
 
 Copy `custom_components/neewer_wifi` into your Home Assistant `config/custom_components/` directory and restart Home Assistant.
 
+## Network requirement
+
+> [!IMPORTANT]
+> Home Assistant needs a **network interface on the same subnet as the light** (same Wi-Fi network/VLAN, an IP in the light's range). The light talks plain UDP on port 5052 and does not reliably answer a controller on another subnet, even when a router can reach it. If your lights sit on a separate IoT VLAN, give the Home Assistant host an interface (or VLAN sub-interface) on that VLAN. Running Home Assistant in Docker? Use `network_mode: host` so it sees the host's interfaces.
+
 ## Usage
 
 1. Add the integration and choose **Discover lights on local network** (scan may take 10–30 seconds on a typical `/24` subnet).
@@ -58,7 +63,7 @@ Discovery enumerates **private RFC1918** IPv4 subnets from Home Assistant networ
 2. Wakeup packet
 3. Heartbeat packet
 
-Routed subnets (for example a light VLAN reachable via a gateway) are included automatically when a matching private route exists. Virtual interfaces such as Docker bridges are skipped. Routes broader than `/16` are ignored to avoid huge scans.
+Routed subnets (for example a light VLAN reachable via a gateway) are included in the scan when a matching private route exists, but controlling a light still needs an interface on its subnet (see [Network requirement](#network-requirement)). Virtual interfaces such as Docker bridges are skipped. Routes broader than `/16` are ignored to avoid huge scans.
 
 A host is identified as a Neewer light when a plausible protocol response is received (heartbeat ack `80 03 00 83`). Probes use ephemeral source ports with limited concurrency (30 workers) and per-host timeouts (~2s).
 
@@ -78,6 +83,7 @@ The light does not report its state over UDP. The integration tracks state local
 |-------|--------|
 | Discovery finds nothing | Confirm light is on WiFi; enter a subnet on the discovery screen (e.g. `192.168.103.0/24`); try manual IP |
 | Cannot connect | Close Neewer app; ensure Home Assistant has a network adapter on the same subnet as the light |
+| Found by discovery but never connects, or goes unavailable | The light is on another subnet/VLAN than Home Assistant. Routing between subnets is not enough: add an interface on the light's subnet to the Home Assistant host (Docker: `network_mode: host`). See [Network requirement](#network-requirement) |
 | Port 5052 in use | Another process bound UDP 5052; stop conflicting service |
 | Wrong brightness/temp | State is local-only; turn light off/on from HA to resync |
 
@@ -110,7 +116,7 @@ ruff check custom_components tests
 - [ ] Adjust brightness slider
 - [ ] Adjust color temperature
 - [ ] Add second light via Discover (multi-select or second add)
-- [ ] Manual path: enter IP when discovery disabled or light on different subnet
+- [ ] Manual path: enter IP when discovery is disabled (Home Assistant still on the light's subnet)
 - [ ] Reload integration; entity remains and controls work
 - [ ] Open Neewer app while HA controls → expect conflict; close app and reload integration
 
