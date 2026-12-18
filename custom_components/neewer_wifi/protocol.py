@@ -203,13 +203,23 @@ class NeewerProtocol(asyncio.DatagramProtocol):
             for listener in self._availability_listeners.get(host, []):
                 listener()
 
-    async def async_connect(self, host: str, client_ip: str) -> None:
-        """Perform handshake and wakeup for a light."""
-        _LOGGER.info("Connecting to Neewer light at %s (client IP %s)", host, client_ip)
+    async def async_connect(self, host: str, client_ip: str, refresh: bool = False) -> None:
+        """Perform handshake and wakeup for a light.
+
+        With refresh, the light is healthy and this only renews its session: it
+        stays connected and available meanwhile, so the periodic re-handshake
+        never shows up in Home Assistant as the light going unavailable.
+        """
+        loop = asyncio.get_running_loop()
+        if refresh:
+            _LOGGER.debug("Refreshing session with Neewer light at %s", host)
+        else:
+            _LOGGER.info("Connecting to Neewer light at %s (client IP %s)", host, client_ip)
         session = self.register_light(host, client_ip)
-        session.connected = False
-        session.last_heartbeat_ack = 0.0
-        session.last_connect_attempt = asyncio.get_running_loop().time()
+        if not refresh:
+            session.connected = False
+            session.last_heartbeat_ack = 0.0
+        session.last_connect_attempt = loop.time()
         handshake = build_handshake(client_ip)
         for _ in range(HANDSHAKE_REPEAT):
             await self._send(host, handshake)
@@ -217,12 +227,12 @@ class NeewerProtocol(asyncio.DatagramProtocol):
         await asyncio.sleep(1.5)
         await self._send(host, WAKEUP_PACKET)
         await asyncio.sleep(1.5)
+        sent_at = loop.time()
         await self._send(host, HEARTBEAT_PACKET)
-        loop = asyncio.get_running_loop()
         deadline = loop.time() + HANDSHAKE_ACK_TIMEOUT
-        while session.last_heartbeat_ack == 0.0 and loop.time() < deadline:
+        while session.last_heartbeat_ack < sent_at and loop.time() < deadline:
             await asyncio.sleep(0.1)
-        if session.last_heartbeat_ack == 0.0:
+        if session.last_heartbeat_ack < sent_at or session.last_heartbeat_ack == 0.0:
             raise TimeoutError(f"Neewer light {host} did not acknowledge the handshake")
         session.connected = True
         session.last_handshake = loop.time()
@@ -267,7 +277,7 @@ class NeewerProtocol(asyncio.DatagramProtocol):
         self.transport.sendto(data, (host, DEFAULT_PORT))
         _LOGGER.debug("Sent %d bytes to %s:%d", len(data), host, DEFAULT_PORT)
 
-    def _start_reconnect(self, host: str, session: _LightSession) -> None:
+    def _start_reconnect(self, host: str, session: _LightSession, refresh: bool = False) -> None:
         """Re-handshake a light in the background.
 
         A handshake takes several seconds. Running it inline would stall the
@@ -276,13 +286,25 @@ class NeewerProtocol(asyncio.DatagramProtocol):
         """
         if session.reconnect_task is not None and not session.reconnect_task.done():
             return
-        session.last_connect_attempt = asyncio.get_running_loop().time()
-        session.reconnect_task = asyncio.create_task(self._async_reconnect(host, session))
+        now = asyncio.get_running_loop().time()
+        session.last_connect_attempt = now
+        if refresh:
+            # A failed refresh waits for the next interval; a light that really
+            # stopped answering is caught by the missed-heartbeat check instead.
+            session.last_handshake = now
+        session.reconnect_task = asyncio.create_task(
+            self._async_reconnect(host, session, refresh)
+        )
 
-    async def _async_reconnect(self, host: str, session: _LightSession) -> None:
+    async def _async_reconnect(
+        self, host: str, session: _LightSession, refresh: bool = False
+    ) -> None:
         """Re-handshake a light, keeping the heartbeat loop alive on failure."""
         try:
-            await self.async_connect(host, session.client_ip)
+            if refresh:
+                await self.async_connect(host, session.client_ip, refresh=True)
+            else:
+                await self.async_connect(host, session.client_ip)
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - keep heartbeat loop alive
@@ -297,7 +319,8 @@ class NeewerProtocol(asyncio.DatagramProtocol):
             while True:
                 now = asyncio.get_running_loop().time()
                 for host, session in list(self._sessions.items()):
-                    if session.reconnect_task is not None and not session.reconnect_task.done():
+                    busy = session.reconnect_task is not None and not session.reconnect_task.done()
+                    if busy and not session.connected:
                         continue
                     if not session.connected:
                         # A dropped session (failed heartbeat send or reconnect)
@@ -305,20 +328,20 @@ class NeewerProtocol(asyncio.DatagramProtocol):
                         if now - session.last_connect_attempt >= RECONNECT_RETRY_INTERVAL:
                             self._start_reconnect(host, session)
                         continue
-                    stale_handshake = now - session.last_handshake >= REHANDSHAKE_INTERVAL
+                    # Connected (a refresh may be running): keep heartbeats going.
                     unresponsive = now - session.last_heartbeat_ack >= heartbeat_timeout
-                    if stale_handshake or unresponsive:
-                        if unresponsive:
-                            _LOGGER.warning(
-                                "No heartbeat response from %s for %.1fs, reconnecting",
-                                host,
-                                now - session.last_heartbeat_ack,
-                            )
-                        else:
-                            _LOGGER.debug("Periodic re-handshake for %s", host)
+                    if unresponsive and not busy:
+                        _LOGGER.warning(
+                            "No heartbeat response from %s for %.1fs, reconnecting",
+                            host,
+                            now - session.last_heartbeat_ack,
+                        )
                         session.connected = False
                         self._start_reconnect(host, session)
                         continue
+                    if not busy and now - session.last_handshake >= REHANDSHAKE_INTERVAL:
+                        _LOGGER.debug("Periodic re-handshake for %s", host)
+                        self._start_reconnect(host, session, refresh=True)
                     try:
                         await self._send(host, HEARTBEAT_PACKET)
                     except Exception as err:  # noqa: BLE001
