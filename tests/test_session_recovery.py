@@ -241,3 +241,66 @@ def test_parallel_setup_binds_once_and_starts_one_heartbeat() -> None:
         assert len(binds) == 2
 
     asyncio.run(scenario())
+
+
+def test_refresh_keeps_a_healthy_light_available(monkeypatch) -> None:
+    """The periodic re-handshake must not flash the light unavailable in HA."""
+
+    async def scenario():
+        protocol = _wired_protocol(monkeypatch, light_acks=True)
+        await protocol.async_connect(HOST, "192.168.16.51")
+        session = protocol._sessions[HOST]
+        seen = []
+        real_send = protocol._send
+
+        async def watching_send(host, data):
+            seen.append(protocol.is_available(HOST))
+            await real_send(host, data)
+
+        protocol._send = watching_send
+        await protocol.async_connect(HOST, "192.168.16.51", refresh=True)
+        assert seen and all(seen)
+        assert session.connected and protocol.is_available(HOST)
+
+    asyncio.run(scenario())
+
+
+def test_failed_refresh_leaves_the_session_to_the_heartbeat_check(monkeypatch) -> None:
+    """A refresh the light ignores raises, but does not mark it disconnected."""
+
+    async def scenario():
+        protocol = _wired_protocol(monkeypatch, light_acks=True)
+        await protocol.async_connect(HOST, "192.168.16.51")
+        protocol.transport.sendto.side_effect = None  # the light goes quiet
+        with pytest.raises(TimeoutError):
+            await protocol.async_connect(HOST, "192.168.16.51", refresh=True)
+        assert protocol._sessions[HOST].connected
+
+    asyncio.run(scenario())
+
+
+def test_heartbeat_loop_refreshes_stale_handshake_without_dropping() -> None:
+    """A stale handshake starts a background refresh; the light stays connected."""
+
+    async def scenario():
+        protocol = _protocol()
+        protocol.transport = MagicMock()
+        protocol.async_connect = AsyncMock()
+        session = protocol.register_light(HOST, "192.168.16.51")
+        session.connected = True
+        session.last_heartbeat_ack = asyncio.get_running_loop().time()
+        session.last_handshake = -1e9
+        task = asyncio.create_task(protocol._heartbeat_loop())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        calls = protocol.async_connect.await_args_list
+        return session.connected, calls, protocol.transport.sendto.call_count
+
+    connected, calls, heartbeats = asyncio.run(scenario())
+    assert connected
+    assert [c.kwargs for c in calls] == [{"refresh": True}]
+    assert heartbeats == 1
